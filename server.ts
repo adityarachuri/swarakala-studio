@@ -24,6 +24,12 @@ import {
   VALID_TRADITIONS,
 } from './shared/aiStudio.ts';
 import {BASE_SECURITY_HEADERS, PROD_ONLY_SECURITY_HEADERS} from './shared/securityHeaders.ts';
+import {
+  createMaintenanceController,
+  handleMaintenanceRequest,
+  type MaintenanceReply,
+} from './shared/maintenance.ts';
+import {createFileStore, DEFAULT_STATE_FILE} from './shared/maintenanceFileStore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -82,6 +88,32 @@ function logAndMakeSafeAiError(err: unknown, fallbackMessage: string): {status: 
   return toSafeAiError(err, fallbackMessage);
 }
 
+const MAINTENANCE_BODY_LIMIT = 16_384;
+
+/** Reads a raw request body with a hard cap (used only for the /__maintenance toggle routes). */
+function readRawBody(req: Request, limit = MAINTENANCE_BODY_LIMIT): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', (chunk: Buffer) => {
+      data += chunk.toString('utf8');
+      if (data.length > limit) {
+        reject(new Error('Request body too large.'));
+        req.destroy();
+      }
+    });
+    req.on('end', () => resolve(data));
+    req.on('error', reject);
+  });
+}
+
+function sendMaintenanceReply(res: Response, reply: MaintenanceReply): void {
+  res.status(reply.status);
+  for (const [name, value] of Object.entries(reply.headers)) {
+    res.setHeader(name, value);
+  }
+  res.send(reply.body);
+}
+
 async function generateWithRetry(
   ai: GoogleGenAI,
   params: Parameters<GoogleGenAI['models']['generateContent']>[0],
@@ -121,6 +153,38 @@ async function startServer() {
     next();
   });
 
+  // Maintenance mode gate (shared contract — see shared/maintenance.ts): while ON, every
+  // non-exempt route gets a 503 (HTML page, or JSON when the client accepts JSON);
+  // /__maintenance* admin routes and the health endpoints stay reachable. The runtime
+  // flag persists in MAINTENANCE_STATE_FILE (default ./.maintenance.json, gitignored);
+  // MAINTENANCE_MODE=true forces ON at boot when no stored state exists yet.
+  const maintenance = createMaintenanceController({
+    env: process.env,
+    store: createFileStore(path.resolve(__dirname, process.env.MAINTENANCE_STATE_FILE ?? DEFAULT_STATE_FILE)),
+  });
+
+  app.use((req, res, next) => {
+    void handleMaintenanceRequest(
+      {
+        pathname: req.path,
+        method: req.method,
+        authorization: req.headers.authorization,
+        accept: req.headers.accept,
+        contentLength: Number(req.headers['content-length'] ?? 0) || null,
+        readBody: () => readRawBody(req),
+      },
+      maintenance
+    )
+      .then((reply) => {
+        if (reply) {
+          sendMaintenanceReply(res, reply);
+        } else {
+          next();
+        }
+      })
+      .catch(next);
+  });
+
   app.use((req, res, next) => {
     if (req.path === '/api/studio/transcribe') {
       express.json({limit: '10mb'})(req, res, next);
@@ -138,9 +202,14 @@ async function startServer() {
     next(err);
   });
 
-  app.get('/api/studio/health', (_req, res) => {
-    const configured = Boolean(process.env.GEMINI_API_KEY?.trim());
-    res.json({status: 'ok', aiReady: configured});
+  app.get('/api/studio/health', (_req, res, next) => {
+    void maintenance
+      .getState()
+      .then((maintenanceState) => {
+        const configured = Boolean(process.env.GEMINI_API_KEY?.trim());
+        res.json({status: 'ok', aiReady: configured, maintenance: maintenanceState.enabled});
+      })
+      .catch(next);
   });
 
   app.post('/api/studio/transcribe', rateLimitMiddleware, async (req, res) => {

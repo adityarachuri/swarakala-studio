@@ -14,9 +14,39 @@ import {
   VALID_TRADITIONS,
 } from '../shared/aiStudio.ts';
 import {BASE_SECURITY_HEADERS, PROD_ONLY_SECURITY_HEADERS} from '../shared/securityHeaders.ts';
+import {
+  createMaintenanceController,
+  createMemoryStore,
+  handleMaintenanceRequest,
+  isMaintenanceState,
+  MAX_ADMIN_BODY_BYTES,
+  normalizeMaintenanceState,
+  toFetchResponse,
+  type MaintenanceState,
+  type MaintenanceStore,
+} from '../shared/maintenance.ts';
 
 interface AssetsFetcher {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+}
+
+/** Minimal structural types for the Durable Object binding (no @cloudflare/workers-types dependency). */
+export interface DurableObjectStorageLike {
+  get<T>(key: string): Promise<T | undefined>;
+  put<T>(key: string, value: T): Promise<void>;
+}
+export interface DurableObjectStateLike {
+  storage: DurableObjectStorageLike;
+}
+export interface DurableObjectStubLike {
+  fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+}
+export interface DurableObjectIdLike {
+  readonly name?: string;
+}
+export interface DurableObjectNamespaceLike {
+  idFromName(name: string): DurableObjectIdLike;
+  get(id: DurableObjectIdLike): DurableObjectStubLike;
 }
 
 export interface Env {
@@ -24,6 +54,10 @@ export interface Env {
   GEMINI_API_KEY?: string;
   APP_ENV?: string;
   CODEOWNER?: string;
+  MAINTENANCE_MODE?: string;
+  MAINTENANCE_MESSAGE?: string;
+  MAINTENANCE_ADMIN_TOKEN?: string;
+  MAINTENANCE?: DurableObjectNamespaceLike;
 }
 
 function applySecurityHeaders(headers: Headers): Headers {
@@ -42,6 +76,76 @@ function applySecurityHeaders(headers: Headers): Headers {
 function jsonResponse(data: unknown, status = 200): Response {
   const headers = applySecurityHeaders(new Headers({'Content-Type': 'application/json; charset=utf-8'}));
   return new Response(JSON.stringify(data), {status, headers});
+}
+
+const DO_STATE_URL = 'https://maintenance-store.internal/state';
+const DO_STATE_KEY = 'maintenance';
+
+/**
+ * Durable Object that persists the global maintenance-mode flag (a single
+ * global instance via idFromName('global')). Declared as a plain class with a
+ * fetch() handler so this entrypoint stays bundlable without extra
+ * Cloudflare-only imports; wrangler.toml binds it as MAINTENANCE.
+ */
+export class MaintenanceStoreDO {
+  constructor(
+    private readonly state: DurableObjectStateLike,
+    private readonly env: Env
+  ) {}
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname === '/state' && request.method === 'GET') {
+      const stored = await this.state.storage.get<MaintenanceState>(DO_STATE_KEY);
+      return jsonResponse(normalizeMaintenanceState(stored));
+    }
+    if (url.pathname === '/state' && request.method === 'PUT') {
+      let body: unknown;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse({error: 'Malformed JSON request body.'}, 400);
+      }
+      if (!isMaintenanceState(body)) {
+        return jsonResponse({error: 'Invalid maintenance state.'}, 400);
+      }
+      await this.state.storage.put(DO_STATE_KEY, body);
+      return jsonResponse(body);
+    }
+    return jsonResponse({error: 'Not Found'}, 404);
+  }
+}
+
+// Per-isolate fallback used when no Durable Object binding is present (the
+// MAINTENANCE_MODE Worker secret remains the reliable one-step in that case).
+// Exported so tests can reset it between cases.
+export const memoryMaintenanceStore = createMemoryStore();
+
+function maintenanceStoreFor(env: Env): MaintenanceStore {
+  const ns = env.MAINTENANCE;
+  if (!ns) return memoryMaintenanceStore;
+  const stub = (): DurableObjectStubLike => ns.get(ns.idFromName('global'));
+  return {
+    async read(): Promise<MaintenanceState | null> {
+      const res = await stub().fetch(DO_STATE_URL);
+      if (!res.ok) throw new Error(`Maintenance store read failed with HTTP ${res.status}.`);
+      return normalizeMaintenanceState(await res.json());
+    },
+    async write(state: MaintenanceState): Promise<void> {
+      const res = await stub().fetch(DO_STATE_URL, {
+        method: 'PUT',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(state),
+      });
+      if (!res.ok) throw new Error(`Maintenance store write failed with HTTP ${res.status}.`);
+    },
+  };
+}
+
+function parseContentLength(header: string | null): number | null {
+  if (!header) return null;
+  const n = Number(header);
+  return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
 async function callGeminiRest(
@@ -123,11 +227,37 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
+    // Maintenance mode gate (shared contract — see shared/maintenance.ts). Runs first on
+    // every request because wrangler.toml sets run_worker_first = true.
+    const maintenance = createMaintenanceController({env, store: maintenanceStoreFor(env)});
+    try {
+      const reply = await handleMaintenanceRequest(
+        {
+          pathname: url.pathname,
+          method: request.method,
+          authorization: request.headers.get('authorization'),
+          accept: request.headers.get('accept'),
+          contentLength: parseContentLength(request.headers.get('content-length')),
+          readBody: async () => {
+            const text = await request.text();
+            if (text.length > MAX_ADMIN_BODY_BYTES) throw new Error('Request body too large.');
+            return text;
+          },
+        },
+        maintenance
+      );
+      if (reply) return toFetchResponse(reply);
+    } catch {
+      return jsonResponse({error: 'Maintenance check failed.'}, 500);
+    }
+
     if (url.pathname === '/api/studio/health' && request.method === 'GET') {
+      const maintenanceState = await maintenance.getState();
       return jsonResponse({
         status: 'ok',
         aiReady: Boolean(env.GEMINI_API_KEY?.trim()),
         runtime: 'cloudflare-workers',
+        maintenance: maintenanceState.enabled,
       });
     }
 
@@ -350,7 +480,18 @@ ${localeDirective}
     }
 
     if (env.ASSETS) {
-      const assetResp = await env.ASSETS.fetch(request);
+      let assetResp = await env.ASSETS.fetch(request);
+      // run_worker_first = true routes every request through this worker, so re-apply the
+      // single-page-application fallback ourselves for asset misses on navigations.
+      if (
+        assetResp.status === 404 &&
+        (request.method === 'GET' || request.method === 'HEAD') &&
+        !url.pathname.startsWith('/api/')
+      ) {
+        assetResp = await env.ASSETS.fetch(
+          new Request(new URL('/index.html', url.origin), {method: request.method, headers: request.headers})
+        );
+      }
       const nextHeaders = applySecurityHeaders(new Headers(assetResp.headers));
       return new Response(assetResp.body, {
         status: assetResp.status,

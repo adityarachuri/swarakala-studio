@@ -1,5 +1,11 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
-import worker, {type Env} from '../../worker/index';
+import worker, {
+  MaintenanceStoreDO,
+  memoryMaintenanceStore,
+  type DurableObjectNamespaceLike,
+  type DurableObjectStateLike,
+  type Env,
+} from '../../worker/index';
 
 function geminiSuccessResponse(payload: Record<string, unknown>): Response {
   return new Response(
@@ -21,7 +27,7 @@ describe('worker fetch handler', () => {
     it('reports aiReady=true when GEMINI_API_KEY is set', async () => {
       const res = await worker.fetch(new Request('https://example.com/api/studio/health'), baseEnv);
       expect(res.status).toBe(200);
-      expect(await res.json()).toEqual({status: 'ok', aiReady: true, runtime: 'cloudflare-workers'});
+      expect(await res.json()).toEqual({status: 'ok', aiReady: true, runtime: 'cloudflare-workers', maintenance: false});
     });
 
     it('reports aiReady=false when GEMINI_API_KEY is missing', async () => {
@@ -283,6 +289,260 @@ describe('worker fetch handler', () => {
       const res = await worker.fetch(new Request('https://example.com/index.html'), env);
       expect(res.status).toBe(200);
       expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    });
+  });
+
+  describe('maintenance mode', () => {
+    const adminToken = 'test-admin-token';
+    const adminEnv: Env = {...baseEnv, MAINTENANCE_ADMIN_TOKEN: adminToken};
+
+    function makeDoBinding(opts: {failRead?: boolean; failWrite?: boolean} = {}) {
+      const storage = new Map<string, unknown>();
+      const state = {
+        storage: {
+          get: async <T>(key: string): Promise<T | undefined> => storage.get(key) as T | undefined,
+          put: async (key: string, value: unknown): Promise<void> => {
+            storage.set(key, value);
+          },
+        },
+      };
+      const doInstance = new MaintenanceStoreDO(state as unknown as DurableObjectStateLike, {});
+      const stub = {
+        fetch: async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+          if (opts.failRead && (!init || init.method !== 'PUT')) {
+            return new Response('do read down', {status: 500});
+          }
+          if (opts.failWrite && init?.method === 'PUT') {
+            return new Response('do write down', {status: 500});
+          }
+          return doInstance.fetch(new Request(input, init));
+        },
+      };
+      const ns: DurableObjectNamespaceLike = {
+        idFromName: () => ({name: 'global'}),
+        get: () => stub,
+      };
+      return {ns, storage};
+    }
+
+    afterEach(() => {
+      // Reset the per-isolate memory fallback store between tests (a stored flag
+      // would otherwise shadow the MAINTENANCE_MODE env boot flag).
+      memoryMaintenanceStore.reset();
+    });
+
+    it('GET /__maintenance reports the disabled status by default', async () => {
+      const res = await worker.fetch(new Request('https://example.com/__maintenance'), baseEnv);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({enabled: false, since: null, message: null});
+    });
+
+    it('MAINTENANCE_MODE=true forces 503 JSON on API routes and 503 HTML on navigations', async () => {
+      const env: Env = {...baseEnv, MAINTENANCE_MODE: 'true', MAINTENANCE_MESSAGE: 'Back soon'};
+      const apiRes = await worker.fetch(
+        new Request('https://example.com/api/studio/compose', {
+          method: 'POST',
+          headers: {Accept: 'application/json'},
+          body: JSON.stringify({prompt: 'x', tradition: 'western'}),
+        }),
+        env
+      );
+      expect(apiRes.status).toBe(503);
+      const apiBody = await apiRes.json();
+      expect(apiBody.error).toBe('maintenance');
+      expect(apiBody.message).toBe('Back soon');
+
+      const pageRes = await worker.fetch(
+        new Request('https://example.com/', {headers: {Accept: 'text/html,application/xhtml+xml,*/*;q=0.8'}}),
+        env
+      );
+      expect(pageRes.status).toBe(503);
+      expect(pageRes.headers.get('Content-Type')).toContain('text/html');
+      expect(await pageRes.text()).toContain('Back soon');
+    });
+
+    it('health endpoint stays reachable and reports maintenance:true when forced on', async () => {
+      const env: Env = {...baseEnv, MAINTENANCE_MODE: '1'};
+      const res = await worker.fetch(new Request('https://example.com/api/studio/health'), env);
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.status).toBe('ok');
+      expect(body.maintenance).toBe(true);
+    });
+
+    it('rejects the admin toggle with 401 when the token is missing or wrong', async () => {
+      const noToken = await worker.fetch(new Request('https://example.com/__maintenance/on', {method: 'POST'}), baseEnv);
+      expect(noToken.status).toBe(401);
+      const wrong = await worker.fetch(
+        new Request('https://example.com/__maintenance/on', {
+          method: 'POST',
+          headers: {Authorization: 'Bearer nope'},
+        }),
+        adminEnv
+      );
+      expect(wrong.status).toBe(401);
+      expect(wrong.headers.get('WWW-Authenticate')).toBe('Bearer');
+    });
+
+    it('toggles ON via the memory fallback (no DO binding) and serves 503 until toggled off', async () => {
+      const onRes = await worker.fetch(
+        new Request('https://example.com/__maintenance/on', {
+          method: 'POST',
+          headers: {Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json'},
+          body: JSON.stringify({message: 'Tuning the veena'}),
+        }),
+        adminEnv
+      );
+      expect(onRes.status).toBe(200);
+      const onBody = await onRes.json();
+      expect(onBody.enabled).toBe(true);
+      expect(onBody.message).toBe('Tuning the veena');
+      expect(typeof onBody.since).toBe('string');
+
+      const statusRes = await worker.fetch(new Request('https://example.com/__maintenance'), adminEnv);
+      expect((await statusRes.json()).enabled).toBe(true);
+
+      const pageRes = await worker.fetch(
+        new Request('https://example.com/some/page', {headers: {Accept: 'text/html'}}),
+        adminEnv
+      );
+      expect(pageRes.status).toBe(503);
+      expect(await pageRes.text()).toContain('Tuning the veena');
+
+      const apiRes = await worker.fetch(
+        new Request('https://example.com/api/studio/compose', {
+          method: 'POST',
+          headers: {Accept: '*/*'},
+          body: '{}',
+        }),
+        adminEnv
+      );
+      expect(apiRes.status).toBe(503);
+      expect((await apiRes.json()).error).toBe('maintenance');
+
+      const offRes = await worker.fetch(
+        new Request('https://example.com/__maintenance/off', {
+          method: 'POST',
+          headers: {Authorization: `Bearer ${adminToken}`},
+        }),
+        adminEnv
+      );
+      expect((await offRes.json()).enabled).toBe(false);
+      const after = await worker.fetch(new Request('https://example.com/nope'), adminEnv);
+      expect(after.status).toBe(404);
+    });
+
+    it('persists the toggle through the Durable Object binding', async () => {
+      const {ns} = makeDoBinding();
+      const env: Env = {...adminEnv, MAINTENANCE: ns};
+      const onRes = await worker.fetch(
+        new Request('https://example.com/__maintenance/on', {
+          method: 'POST',
+          headers: {Authorization: `Bearer ${adminToken}`},
+        }),
+        env
+      );
+      expect(onRes.status).toBe(200);
+      expect((await onRes.json()).enabled).toBe(true);
+
+      const pageRes = await worker.fetch(new Request('https://example.com/'), env);
+      expect(pageRes.status).toBe(503);
+
+      const statusRes = await worker.fetch(new Request('https://example.com/__maintenance'), env);
+      expect((await statusRes.json()).enabled).toBe(true);
+
+      await worker.fetch(
+        new Request('https://example.com/__maintenance/off', {
+          method: 'POST',
+          headers: {Authorization: `Bearer ${adminToken}`},
+        }),
+        env
+      );
+      const after = await worker.fetch(new Request('https://example.com/__maintenance'), env);
+      expect((await after.json()).enabled).toBe(false);
+    });
+
+    it('falls back to the env boot flag when the Durable Object read fails', async () => {
+      const {ns} = makeDoBinding({failRead: true});
+      const resOff = await worker.fetch(new Request('https://example.com/__maintenance'), {MAINTENANCE: ns});
+      expect((await resOff.json()).enabled).toBe(false);
+      const resOn = await worker.fetch(new Request('https://example.com/__maintenance'), {
+        MAINTENANCE: ns,
+        MAINTENANCE_MODE: 'yes',
+      });
+      expect((await resOn.json()).enabled).toBe(true);
+    });
+
+    it('returns a safe 500 when the Durable Object write fails during a toggle', async () => {
+      const {ns} = makeDoBinding({failWrite: true});
+      const env: Env = {...adminEnv, MAINTENANCE: ns};
+      const res = await worker.fetch(
+        new Request('https://example.com/__maintenance/on', {
+          method: 'POST',
+          headers: {Authorization: `Bearer ${adminToken}`},
+        }),
+        env
+      );
+      expect(res.status).toBe(500);
+      expect((await res.json()).error).toBe('Maintenance check failed.');
+    });
+
+    it('serves the SPA index.html for asset misses on navigations (run_worker_first)', async () => {
+      const assets = {
+        fetch: vi.fn(async (input: RequestInfo | URL) => {
+          const p = new URL(String(input instanceof Request ? input.url : input)).pathname;
+          if (p === '/index.html') {
+            return new Response('<html>app shell</html>', {status: 200, headers: {'Content-Type': 'text/html'}});
+          }
+          return new Response('not found', {status: 404});
+        }),
+      };
+      const env: Env = {...baseEnv, ASSETS: assets};
+      const res = await worker.fetch(new Request('https://example.com/some/client/route'), env);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain('app shell');
+      // Non-navigation misses keep their 404.
+      const postRes = await worker.fetch(new Request('https://example.com/missing', {method: 'POST'}), env);
+      expect(postRes.status).toBe(404);
+    });
+
+    it('MaintenanceStoreDO serves GET/PUT state and rejects bad payloads', async () => {
+      const storage = new Map<string, unknown>();
+      const state = {
+        storage: {
+          get: async <T>(key: string): Promise<T | undefined> => storage.get(key) as T | undefined,
+          put: async (key: string, value: unknown): Promise<void> => {
+            storage.set(key, value);
+          },
+        },
+      };
+      const d = new MaintenanceStoreDO(state as unknown as DurableObjectStateLike, {});
+
+      const empty = await d.fetch(new Request('https://do.internal/state'));
+      expect(empty.status).toBe(200);
+      expect(await empty.json()).toBeNull();
+
+      const badJson = await d.fetch(new Request('https://do.internal/state', {method: 'PUT', body: '{oops'}));
+      expect(badJson.status).toBe(400);
+
+      const badShape = await d.fetch(
+        new Request('https://do.internal/state', {method: 'PUT', body: JSON.stringify({enabled: 'yes'})})
+      );
+      expect(badShape.status).toBe(400);
+
+      const ok = await d.fetch(
+        new Request('https://do.internal/state', {
+          method: 'PUT',
+          body: JSON.stringify({enabled: true, since: '2026-01-01T00:00:00.000Z', message: 'hi'}),
+        })
+      );
+      expect(ok.status).toBe(200);
+
+      const read = await d.fetch(new Request('https://do.internal/state'));
+      expect(await read.json()).toEqual({enabled: true, since: '2026-01-01T00:00:00.000Z', message: 'hi'});
+
+      const other = await d.fetch(new Request('https://do.internal/other'));
+      expect(other.status).toBe(404);
     });
   });
 });
