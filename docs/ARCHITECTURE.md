@@ -42,8 +42,11 @@ Both backends implement the identical `/api/studio/*` contract, defined once in
 server.ts                 Express entrypoint (Node/local dev + non-Workers hosting)
 worker/index.ts            Cloudflare Workers entrypoint (edge deploy)
 shared/aiStudio.ts         Framework-agnostic AI-studio request/response contract (used by both)
+shared/maintenance.ts      Maintenance-mode contract shared by both runtimes (see §7.5)
+shared/maintenanceFileStore.ts  Node-only state-file store for maintenance mode (used by server.ts)
 vite.config.ts             Vite + PWA + Tailwind build config
 wrangler.toml               Cloudflare Workers deployment manifest
+public/maintenance.html    Static self-contained maintenance page (inline CSS; see §7.5)
 scripts/
   verify-repo-compliance.mjs   Governance/secret-hygiene audit (CI Gate 1 + 3)
   bootstrap-github-cloudflare.sh
@@ -207,6 +210,35 @@ Neither backend ever sends `GEMINI_API_KEY` to the browser. Node reads it from `
 (`.env` locally, Workers `secret` in production); Workers reads it from the `Env` binding
 (`wrangler secret put GEMINI_API_KEY`).
 
+### 7.5 Maintenance mode (`shared/maintenance.ts`)
+
+Both runtimes share one maintenance-mode contract, implemented in `shared/maintenance.ts`
+and wired into `server.ts` (Express middleware, right after the security headers) and
+`worker/index.ts` (first thing in `fetch`, because `wrangler.toml` sets
+`run_worker_first = true` so the worker sees every request):
+
+- **ON**: every request except the exempt list returns **503** — a self-contained HTML
+  page (`public/maintenance.html` / `renderMaintenancePage()`, inline CSS, no external
+  assets) or JSON `{"error":"maintenance",...}` when the `Accept` header asks for JSON.
+- **Exempt (always reachable)**: `GET /__maintenance` → `{enabled, since, message}`;
+  `POST /__maintenance/on|off` → admin toggle guarded by
+  `Authorization: Bearer $MAINTENANCE_ADMIN_TOKEN` (constant-time compare, never
+  logged); health endpoints (`/healthz`, `/api/health`, `/health`, `/api/studio/health`)
+  keep responding and include `"maintenance": true|false` in their payload.
+- **OFF**: zero behavior change — the gate returns `null` and the runtime proceeds as before.
+- **State & precedence**: env `MAINTENANCE_MODE=true` forces ON at boot (on Cloudflare a
+  Worker secret applies without redeploy); `MAINTENANCE_MESSAGE` sets the page text.
+  The runtime toggle persists to the `MaintenanceStoreDO` Durable Object (bound as
+  `MAINTENANCE` in `wrangler.toml`) in the Worker, and to `MAINTENANCE_STATE_FILE`
+  (default `./.maintenance.json`, gitignored) in the Node server. A stored runtime flag
+  wins over the env boot flag; if the store is unreachable, the env flag applies.
+
+One step in production:
+
+- Worker runtime toggle: `curl -X POST https://<host>/__maintenance/on -H "Authorization: Bearer $MAINTENANCE_ADMIN_TOKEN"`
+- Worker boot-only (no redeploy): `wrangler secret put MAINTENANCE_MODE true`
+- Node server: `curl -X POST http://localhost:3000/__maintenance/on -H "Authorization: Bearer $MAINTENANCE_ADMIN_TOKEN"`
+
 ## 8. Build & deployment
 
 - **Dev**: `npm run dev` → `tsx server.ts`, which mounts Vite in middleware mode (HMR on by
@@ -216,7 +248,10 @@ Neither backend ever sends `GEMINI_API_KEY` to the browser. Node reads it from `
 - **Node hosting**: `npm run build && npm start` (`node server.ts`, `NODE_ENV=production`
   serves `dist/` statically).
 - **Cloudflare Workers**: `npm run cf:deploy` (`vite build && wrangler deploy`); `wrangler.toml`
-  binds the built `dist/` as static assets and routes everything else through `worker/index.ts`.
+  binds the built `dist/` as static assets and runs `worker/index.ts` first on every request
+  (`run_worker_first = true`), so the worker serves the `/api/*` routes, the maintenance-mode
+  503 gate, and static assets via its `env.ASSETS.fetch` fallback (with the SPA
+  `not_found_handling` re-applied for navigation misses).
 - **CI** (`.github/workflows/ci-devsecops.yml`, on every push/PR to `main`):
   1. *Hygiene & compliance* — `scripts/verify-repo-compliance.mjs` (governance files, codeowner,
      forbidden-attribution/secret-pattern scan) + Gitleaks.
@@ -251,7 +286,12 @@ The suite uses Vitest with `environment: 'jsdom'` and `fake-indexeddb/auto` (see
   scale/tala and stays within it).
 - `tests/worker/index.test.ts` — the Cloudflare Worker `fetch` handler end-to-end, with
   `global.fetch` stubbed to simulate the upstream Gemini REST API (success, 503, 403, 404-fallback,
-  malformed JSON, oversized payload, missing-secret, `ASSETS` fallback).
+  malformed JSON, oversized payload, missing-secret, `ASSETS` fallback), plus the
+  maintenance-mode gate, Durable Object store, and SPA asset fallback.
+- `tests/shared/maintenance.test.ts`, `tests/shared/maintenanceFileStore.test.ts`,
+  `tests/shared/maintenancePage.test.ts` — the full maintenance-mode contract (status/toggle
+  auth with constant-time compare, 503 HTML vs JSON content negotiation, exempt routes,
+  env boot override, store round-trips) with 100% coverage of the new modules.
 
 Run with `npm test` (single run) or `npm run test:coverage` (adds a v8 coverage report). React
 components (`src/components/`, `src/App.tsx`) and the Three.js procedural-asset modules

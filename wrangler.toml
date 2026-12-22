@@ -8,7 +8,20 @@ workers_dev = true
 directory = "./dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
-run_worker_first = ["/api/*"]
+# The worker must run first on every request so maintenance mode can intercept
+# all routes with a 503 (see shared/maintenance.ts); static assets are served by
+# the worker's env.ASSETS.fetch fallback.
+run_worker_first = true
+
+# Durable Object that persists the runtime maintenance-mode flag, so the admin
+# toggle (POST /__maintenance/on|off) works in production with one curl.
+[[durable_objects.bindings]]
+name = "MAINTENANCE"
+class_name = "MaintenanceStoreDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MaintenanceStoreDO"]
 
 [observability]
 enabled = true
