@@ -55,7 +55,7 @@
     "fake-indexeddb": "^6.2.3",
     "jsdom": "^27.2.0",
     "tailwindcss": "^4.3.3",
-    "tsx": "^4.21.0",
+    "tsx": "^4.23.16",
     "typescript": "^7.0.2",
     "vitest": "^5.1.1",
     "@types/express": "^5.0.6"
