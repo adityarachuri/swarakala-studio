@@ -52,7 +52,7 @@
     "@vitest/coverage-v8": "^5.1.1",
     "autoprefixer": "^10.4.21",
     "esbuild": "^0.28.2",
-    "fake-indexeddb": "^6.2.3",
+    "fake-indexeddb": "^6.2.9",
     "jsdom": "^27.2.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
